@@ -1,0 +1,9 @@
+/.upstream/
+/bin/
+/.venv/
+/runtime/
+__pycache__/
+*.pyc
+.env
+auth.json
+*.key

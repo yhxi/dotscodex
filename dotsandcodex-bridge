@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export DOTSANDCODEX_SOCKET="${DOTSANDCODEX_SOCKET-/run/dotsandcodex.sock}"
+exec "$root/.upstream/wechat2dot/.venv/bin/wechat2dot" "$@"

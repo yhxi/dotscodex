@@ -1,0 +1,14 @@
+[Unit]
+Description=DotsandCodex Codex worker
+After=network-online.target
+
+[Service]
+User=dotscodex
+Group=dotscodex
+ExecStart=/opt/DotsandCodex/bin/dotsandcodex-runner -workspace /srv/dotscodex/project -codex /usr/local/bin/codex
+Environment=HOME=/var/lib/dotscodex CODEX_HOME=/var/lib/dotscodex/.codex
+UnsetEnvironment=OPENAI_API_KEY
+StateDirectory=dotscodex
+StateDirectoryMode=0700
+PrivateTmp=yes
+UMask=0077

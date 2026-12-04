@@ -1,0 +1,12 @@
+[Unit]
+Description=DotsandCodex private Codex socket
+
+[Socket]
+ListenStream=/run/dotsandcodex.sock
+SocketUser=root
+SocketGroup=dotsandcodex
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
