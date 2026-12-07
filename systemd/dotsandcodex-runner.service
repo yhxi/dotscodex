@@ -11,4 +11,6 @@ UnsetEnvironment=OPENAI_API_KEY
 StateDirectory=dotscodex
 StateDirectoryMode=0700
 PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/dotscodex/project
 UMask=0077

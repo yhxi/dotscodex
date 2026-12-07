@@ -33,39 +33,60 @@ def patch_bridge(directory):
     store = directory / "store.py"
     replace_once(
         store,
-        "                from .message_format import partial_quote\n",
-        """                if getattr(self, "dotsandcodex_enabled", False):
+        '                if self.work_queue_limit is not None and count + added >= self.work_queue_limit:\n                    raise BridgeError("inbox_full")\n',
+        """                if self.work_queue_limit is not None and count + added >= self.work_queue_limit:
+                    raise BridgeError("inbox_full")
+                if getattr(self, "dotsandcodex_enabled", False):
                     from . import codex_queue
-                    prompt = codex_queue.route(text)
-                    if prompt is not None:
+                    status_code = codex_queue.task_status_code(text) if not refs and not quotes else None
+                    limits = not refs and not quotes and codex_queue.is_limits_query(text)
+                    generation = codex_queue.image_generation_prompt(text) if not refs and not quotes else None
+                    prompt = "" if limits else codex_queue.route(text)
+                    if generation is not None:
+                        prompt = generation
+                    if prompt is not None or status_code is not None:
                         self.db.execute(
                             "INSERT INTO messages(id,account,peer,source_id,text,created_at,context_token) "
                             "VALUES(?,?,?,?,?,?,?)",
                             (identifier, binding["id"], peer, source, "[Codex]", created_at, context),
                         )
                         self._ensure_work(identifier)
-                        codex_queue.enqueue(self, identifier, prompt, bool(refs or quotes))
+                        if status_code is not None:
+                            codex_queue.enqueue_status(self, identifier, binding, status_code)
+                        else:
+                            codex_queue.enqueue(self, identifier, prompt, bool(refs or quotes), limits=limits,
+                                                generate=generation is not None)
                         added += 1
                         new_ids.append(identifier)
                         continue
-                from .message_format import partial_quote
+                question_text = text
 """,
     )
     cli = directory / "cli.py"
     replace_once(
+        store,
+        '                for aid in cached_aids:\n                    self.db.execute("INSERT OR IGNORE INTO attachment_links VALUES(?,?)", (identifier,aid))\n',
+        '''                for aid in cached_aids:
+                    self.db.execute("INSERT OR IGNORE INTO attachment_links VALUES(?,?)", (identifier,aid))
+                if getattr(self, "dotsandcodex_enabled", False):
+                    codex_queue.queue_image_question(self, identifier, question_text, binding, created_at,
+                                                     allow_recent=not quotes)
+''',
+    )
+    replace_once(
         cli,
         '    wakes = {name: anyio.Event() for name in ("send", "event", "media", "typing")}\n',
-        '    wakes = {name: anyio.Event() for name in ("send", "event", "media", "typing", "codex")}\n',
+        '    wakes = {name: anyio.Event() for name in ("send", "event", "media", "typing", "codex", "limits", "image-jobs")}\n',
     )
     replace_once(
         cli,
         '                            notify("media", "event", "typing")\n',
-        '                            notify("media", "event", "typing", "codex")\n',
+        '                            notify("media", "event", "typing", "codex", "limits", "image-jobs")\n',
     )
     replace_once(
         cli,
         '                elif name == "event" and result:\n',
-        '''                elif name == "codex" and result:
+        '''                elif name in ("codex", "limits", "image-jobs", "codex-progress") and result:
                     notify("send")
                     delay = 0
                 elif name == "event" and result:
@@ -79,8 +100,23 @@ def patch_bridge(directory):
             if runner_socket:
                 from . import codex_queue
                 def process_codex():
-                    return codex_queue.tick(store, lambda prompt: codex_queue.request_codex(runner_socket, prompt))
+                    return codex_queue.tick(
+                        store,
+                        execute=lambda prompt: codex_queue.request_codex(runner_socket, prompt),
+                        view_image=lambda prompt, image: codex_queue.request_codex(runner_socket, prompt, image),
+                        lane="project",
+                    )
+                def process_limits():
+                    return codex_queue.tick(store, get_limits=lambda: codex_queue.request_limits(runner_socket),
+                                            lane="quick")
+                def process_images():
+                    return codex_queue.tick(store,
+                                            generate_image=lambda prompt: codex_queue.request_generated_image(runner_socket, prompt),
+                                            lane="image")
                 tasks.start_soon(worker, "codex", process_codex)
+                tasks.start_soon(worker, "limits", process_limits)
+                tasks.start_soon(worker, "image-jobs", process_images)
+                tasks.start_soon(worker, "codex-progress", lambda: codex_queue.queue_progress(store), 1)
 ''',
     )
     replace_once(
@@ -121,11 +157,11 @@ def patch_scheduling(directory):
     cli = directory / "cli.py"
     replace_once(
         cli,
-        "                elif name == \"event\" and result:\n",
+        '                elif name == "media" and result:\n',
         '''                elif name == "schedule" and result:
-                    notify("send", "event")
+                    notify("send", "event", "codex", "limits", "image-jobs")
                     delay = 0
-                elif name == "event" and result:
+                elif name == "media" and result:
 ''',
     )
     replace_once(
@@ -164,6 +200,9 @@ def main():
     command = weclaw / "cmd" / "dotsandcodex"
     command.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / "runner.go", command / "main.go")
+    shutil.copyfile(ROOT / "codex_limits.go", command / "codex_limits.go")
+    shutil.copyfile(ROOT / "codex_imagegen.go", command / "codex_imagegen.go")
+    shutil.copyfile(ROOT / "codex_task.go", command / "codex_task.go")
     binary = ROOT / "bin" / "dotsandcodex-runner"
     binary.parent.mkdir(exist_ok=True)
     subprocess.run(["go", "build", "-o", binary, "./cmd/dotsandcodex"], cwd=weclaw, check=True)
