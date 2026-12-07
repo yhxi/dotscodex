@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 )
 
@@ -48,6 +49,10 @@ func snapshotProject(ctx context.Context, workspace string) fileSnapshot {
 	result.complete = true
 	var bytesLeft int64 = 32 << 20
 	for _, name := range strings.Split(string(data), "\x00") {
+		if ctx.Err() != nil {
+			result.complete = false
+			break
+		}
 		if name == "" || !filepath.IsLocal(name) {
 			continue
 		}
@@ -136,9 +141,13 @@ func recordedCheck(command string, exitCode *int) string {
 }
 
 func runCodexProject(ctx context.Context, executable, workspace, prompt string) (string, error) {
+	return runCodexProjectMode(ctx, executable, workspace, prompt, "workspace-write")
+}
+
+func runCodexProjectMode(ctx context.Context, executable, workspace, prompt, sandbox string) (string, error) {
 	before := snapshotProject(ctx, workspace)
 	command := exec.CommandContext(ctx, executable, "exec", "--json", "--model", codexModel,
-		"--sandbox", "workspace-write", "-c", codexEffort, "-c", "approval_policy=never", "-")
+		"--sandbox", sandbox, "-c", codexEffort, "-c", "approval_policy=never", "-")
 	command.Dir = workspace
 	command.Stdin = strings.NewReader("执行下面的微信任务。修改文件后，运行合适的验证，请如实汇报结果。\n\n" + prompt)
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -177,23 +186,31 @@ func runCodexProject(ctx context.Context, executable, workspace, prompt string) 
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		command.Cancel()
-		command.Wait()
-		return "", err
+	runErr := scanner.Err()
+	if runErr != nil {
+		_ = command.Cancel()
 	}
-	if err := command.Wait(); err != nil {
-		return "", err
+	if err := command.Wait(); runErr == nil {
+		runErr = err
 	}
-	if reply == "" {
-		return "", errors.New("Codex returned no task reply")
+	if ctx.Err() != nil {
+		runErr = ctx.Err()
 	}
-	after := snapshotProject(ctx, workspace)
+	if runErr == nil && reply == "" {
+		runErr = errors.New("Codex returned no task reply")
+	}
+	// The execution deadline must still leave time to inspect any partial writes.
+	auditContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	after := snapshotProject(auditContext, workspace)
 	changes := workspaceChanges(before, after)
-	if len(changes) == 0 && len(checks) == 0 && before.complete && after.complete {
+	if runErr == nil && len(changes) == 0 && len(checks) == 0 && before.complete && after.complete {
 		return reply, nil
 	}
-	lines := []string{truncateUTF8(reply, 23500), "", "验收摘要"}
+	lines := []string{"验收摘要"}
+	if runErr == nil {
+		lines = append([]string{truncateUTF8(reply, 23500), ""}, lines...)
+	}
 	if len(changes) > 0 {
 		for i, change := range changes {
 			if i == 12 {
@@ -203,6 +220,9 @@ func runCodexProject(ctx context.Context, executable, workspace, prompt string) 
 			lines = append(lines, "- "+truncateUTF8(strings.Join(strings.Fields(change), " "), 180))
 		}
 	}
+	if runErr != nil && len(changes) == 0 && before.complete && after.complete {
+		lines = append(lines, "此次核对未发现工作区文件变化。")
+	}
 	if !before.complete || !after.complete {
 		lines = append(lines, "工作区文件核对未能完整覆盖。")
 	}
@@ -211,7 +231,7 @@ func runCodexProject(ctx context.Context, executable, workspace, prompt string) 
 	} else {
 		lines = append(lines, "验证："+strings.Join(checks, "；"))
 	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n"), runErr
 }
 
 func truncateUTF8(text string, limit int) string {

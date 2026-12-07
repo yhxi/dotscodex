@@ -13,6 +13,9 @@ WALL_TIME = re.compile(
     r"(?:[:：]\s*([0-9]{1,2})|[点时]\s*(?:(半)|([0-9]{1,2})\s*分)?)"
 )
 CANCEL = re.compile(r"(?:/定时\s+取消|取消定时)\s+([0-9a-f]{10})", re.IGNORECASE)
+EXPIRY = re.compile(r"[；;]\s*逾期\s*(?:([0-9]{1,5})\s*分钟\s*跳过|补跑)\s*$")
+TASK_ACTION = re.compile(r"/任务\s+(结果|取消)\s+([0-9a-f]{10})", re.IGNORECASE)
+TARGETS = {"dot": "小D", "codex": "Codex", "attachment": "图片推送"}
 WEEKDAYS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 WEEK = 7 * 86400
 USAGE = "【定时】请写明具体时间和任务。例如：/定时 30分钟 c 检查项目；明天上午9点给我发进度；每周一上午10点半给我发 GitHub 周榜。"
@@ -29,6 +32,14 @@ class Request:
 
 def route(text):
     text = text.strip()
+    from . import codex_queue
+
+    action = TASK_ACTION.fullmatch(text)
+    if action:
+        return Request("result" if action[1] == "结果" else "cancel_run", action[2].lower())
+    code = codex_queue.task_status_code(text)
+    if code is not None:
+        return Request("status", code)
     if text in ("/定时 列表", "查看定时", "定时列表"):
         return Request("list")
     cancel = CANCEL.fullmatch(text)
@@ -96,9 +107,45 @@ def setup(store):
         """)
         columns = {row[1] for row in store.db.execute("PRAGMA table_info(wechat_scheduled_tasks)")}
         for name, schema in (("target", "TEXT NOT NULL DEFAULT 'dot'"), ("interval_seconds", "INTEGER"),
-                             ("attachment_id", "TEXT")):
+                             ("attachment_id", "TEXT"), ("max_lateness", "INTEGER")):
             if name not in columns:
                 store.db.execute(f"ALTER TABLE wechat_scheduled_tasks ADD COLUMN {name} {schema}")
+        missing_origins = store.db.execute("""
+            SELECT t.message_id,t.account,t.peer FROM wechat_scheduled_tasks t
+            WHERE t.prompt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id=t.message_id)
+        """).fetchall()
+        for task in missing_origins:
+            message_id = task["message_id"]
+            now = store.clock()
+            store.db.execute("""
+                INSERT INTO messages(id,account,peer,source_id,text,created_at)
+                VALUES(?,?,?,?,'[微信定时指令]',?)
+            """, (message_id, task["account"], task["peer"], "wechat-schedule-origin:" + message_id, now))
+            store._ensure_work(message_id)
+            store.db.execute("UPDATE message_work SET state='completed',updated_at=? WHERE message_id=?", (now, message_id))
+        store.db.execute("""
+            CREATE TABLE IF NOT EXISTS wechat_schedule_runs (
+                schedule_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                due_at REAL NOT NULL,
+                target TEXT NOT NULL,
+                message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                outcome TEXT NOT NULL,
+                PRIMARY KEY(schedule_id,due_at)
+            )
+        """)
+        store.db.execute("CREATE INDEX IF NOT EXISTS schedule_run_message ON wechat_schedule_runs(message_id)")
+        store.db.execute("""
+            INSERT OR IGNORE INTO wechat_schedule_runs(schedule_id,due_at,target,message_id,outcome)
+            SELECT original.id,
+                   CASE WHEN substr(m.source_id,length(original.id)+18,1)=':'
+                        THEN CAST(substr(m.source_id,length(original.id)+19) AS REAL) ELSE m.created_at END,
+                   CASE WHEN m.text='[Codex]' THEN 'codex' ELSE 'dot' END,m.id,'dispatched'
+            FROM messages m JOIN messages original
+              ON original.id=substr(m.source_id,18,instr(substr(m.source_id,18)||':',':')-1)
+             AND original.account=m.account AND original.peer=m.peer
+            WHERE m.source_id GLOB 'wechat-scheduled:*'
+              AND NOT EXISTS (SELECT 1 FROM wechat_schedule_runs h WHERE h.message_id=m.id)
+        """)
 
 
 def schedule_code(message_id):
@@ -109,6 +156,66 @@ def due_label(timestamp):
     return datetime.fromtimestamp(timestamp, BEIJING).strftime("%m月%d日 %H:%M")
 
 
+def status_text(store, account, peer, code):
+    from .codex_queue import DELIVERY_LABELS, OUTCOME_LABELS
+
+    schedules = store.db.execute("""
+        SELECT m.id, t.due_at AS next_due, t.confirmed,
+               COALESCE(t.target, (SELECT target FROM wechat_schedule_runs h WHERE h.schedule_id=m.id LIMIT 1)) AS target
+        FROM messages m LEFT JOIN wechat_scheduled_tasks t ON t.message_id=m.id AND t.prompt IS NOT NULL
+        WHERE m.account=? AND m.peer=? AND (?='' OR substr(m.id,5,10)=?)
+          AND (t.message_id IS NOT NULL OR EXISTS (SELECT 1 FROM wechat_schedule_runs h WHERE h.schedule_id=m.id))
+        ORDER BY m.rowid DESC LIMIT 5
+    """, (account, peer, code, code)).fetchall()
+    if not schedules:
+        return None
+    if code and len(schedules) != 1:
+        return "【定时任务】编号匹配多条记录。"
+    lines = ["【定时任务】北京时间"]
+    has_codex = store.db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_task_runs'").fetchone()
+    for schedule in schedules:
+        label = f"{schedule_code(schedule['id'])} · {TARGETS[schedule['target']]}"
+        if schedule["next_due"] is not None:
+            state = "等待触发" if schedule["confirmed"] else "等待确认"
+            label += f" · {state} {due_label(schedule['next_due'])}"
+        lines.append(label)
+        runs = store.db.execute("""
+            SELECT h.*,w.state AS work,r.status AS delivery
+            FROM wechat_schedule_runs h LEFT JOIN message_work w ON w.message_id=h.message_id
+            LEFT JOIN replies r ON r.client_id=(
+                SELECT q.client_id FROM replies q WHERE q.message_id=h.message_id
+                AND ((h.target='dot' AND q.final=1 AND q.is_notice=0)
+                  OR (h.target='attachment' AND q.attachment_id IS NOT NULL))
+                ORDER BY q.rowid DESC LIMIT 1
+            ) WHERE h.schedule_id=? ORDER BY h.due_at DESC LIMIT ?
+        """, (schedule["id"], 5 if code else 1)).fetchall()
+        for run in runs:
+            delivery = run["delivery"]
+            if run["outcome"] == "dispatched" and run["target"] == "codex" and has_codex:
+                execution = store.db.execute("""
+                    SELECT t.*,r.status AS delivery FROM codex_task_runs t LEFT JOIN replies r ON r.client_id=t.reply_id
+                    WHERE t.message_id=?
+                """, (run["message_id"],)).fetchone()
+                if execution:
+                    delivery = execution["delivery"]
+                    state = (OUTCOME_LABELS.get(execution["outcome"], "执行完成") if execution["finished_at"] is not None
+                             else "执行中" if execution["started_at"] is not None else "排队中")
+                else:
+                    state = "已派发"
+            else:
+                state = {"expired": "已过期跳过", "cancelled": "已取消", "released": "已提交发送",
+                         "attachment_failed": "附件已失效"}.get(run["outcome"])
+                if state is None:
+                    state = {"active": "执行中", "completed": "执行完成", "failed": "执行失败",
+                             "interrupted": "执行中断"}.get(run["work"], "排队中" if run["work"] else "记录已清理")
+            if delivery:
+                state += " · " + DELIVERY_LABELS.get(delivery, "等待发送")
+            elif state in ("执行完成", "已提交发送"):
+                state += " · 等待发送"
+            lines.append(f"  {due_label(run['due_at'])} · {state}")
+    return "\n".join(lines)
+
+
 def list_tasks(store, account, peer):
     rows = store.db.execute("""
         SELECT message_id,due_at,prompt,target,interval_seconds FROM wechat_scheduled_tasks
@@ -116,12 +223,11 @@ def list_tasks(store, account, peer):
     """, (account, peer)).fetchall()
     if not rows:
         return "【定时】目前没有待执行任务。"
-    labels = {"dot": "小D", "codex": "Codex", "attachment": "图片推送"}
     lines = ["【定时】待执行任务（北京时间）"]
     for row in rows[:20]:
         task = " ".join(row["prompt"].split())[:80]
         repeat = " · 每周" if row["interval_seconds"] else ""
-        lines.append(f"{schedule_code(row['message_id'])} · {due_label(row['due_at'])} · {labels[row['target']]}{repeat}\n{task}")
+        lines.append(f"{schedule_code(row['message_id'])} · {due_label(row['due_at'])} · {TARGETS[row['target']]}{repeat}\n{task}")
     if len(rows) > 20:
         lines.append("当前显示最早的 20 条。")
     return "\n\n".join(lines)
@@ -129,12 +235,14 @@ def list_tasks(store, account, peer):
 
 def cancel_task(store, account, peer, code):
     rows = store.db.execute("""
-        SELECT message_id FROM wechat_scheduled_tasks WHERE account=? AND peer=? AND prompt IS NOT NULL
+        SELECT message_id,due_at,target FROM wechat_scheduled_tasks WHERE account=? AND peer=? AND prompt IS NOT NULL
         AND substr(message_id,5,10)=? LIMIT 2
     """, (account, peer, code)).fetchall()
     if len(rows) != 1:
         return "【定时】找不到唯一的待执行任务，请用「/定时 列表」查看。"
-    store.db.execute("DELETE FROM wechat_scheduled_tasks WHERE message_id=?", (rows[0]["message_id"],))
+    task = rows[0]
+    record_run(store, task, "cancelled")
+    store.db.execute("DELETE FROM wechat_scheduled_tasks WHERE message_id=?", (task["message_id"],))
     return f"【定时】已取消任务 {code}。"
 
 
@@ -146,31 +254,43 @@ def enqueue(store, message_id, account, peer, request, has_attachments):
     due_at, interval = schedule_time(request, now)
     target = "dot"
     prompt = None
+    max_lateness = None
     if has_attachments:
         confirmation = "【定时】请单独发送文字任务，不要带附件或引用。"
     elif request.action == "list":
         confirmation = list_tasks(store, account, peer)
     elif request.action == "cancel":
         confirmation = cancel_task(store, account, peer, request.prompt)
+    elif request.action == "status":
+        binding = {"id": account, "owner": peer}
+        confirmation = codex_queue.task_status_text(store, binding, request.prompt, include_schedules=True)
+    elif request.action in ("result", "cancel_run"):
+        confirmation = codex_queue.task_action(store, account, peer, request.prompt, request.action)
     elif due_at is None or not request.prompt or len(request.prompt.encode()) > 60000:
         confirmation = USAGE
     else:
-        codex_prompt = codex_queue.route(request.prompt)
+        expiry = EXPIRY.search(request.prompt)
+        text = request.prompt[:expiry.start()].rstrip() if expiry else request.prompt
+        if expiry and expiry[1] is not None:
+            max_lateness = int(expiry[1]) * 60
+        codex_prompt = codex_queue.route(text)
         if codex_prompt is not None and not getattr(store, "dotsandcodex_enabled", False):
             confirmation = "【定时】当前 Codex 执行入口尚未启用。"
-        elif codex_prompt == "":
+        elif not text or codex_prompt == "":
             confirmation = USAGE
         else:
             target = "codex" if codex_prompt is not None else "dot"
-            prompt = request.prompt if codex_prompt is None else codex_prompt
+            prompt = text if codex_prompt is None else codex_prompt
             who = "Codex" if target == "codex" else "小D"
             repeat = "每周重复，首次" if interval else "单次，"
             code = schedule_code(message_id)
             confirmation = f"【定时】已安排（{repeat}北京时间 {due_label(due_at)}）。届时交给{who}，结果回到微信。\n任务编号：{code}"
+            if max_lateness is not None:
+                confirmation += f"\n逾期超过 {max_lateness // 60} 分钟跳过。"
     store.db.execute(
-        """INSERT INTO wechat_scheduled_tasks(message_id,account,peer,due_at,prompt,confirmation,target,interval_seconds)
-           VALUES(?,?,?,?,?,?,?,?)""",
-        (message_id, account, peer, due_at or now, prompt, confirmation, target, interval),
+        """INSERT INTO wechat_scheduled_tasks(message_id,account,peer,due_at,prompt,confirmation,target,interval_seconds,max_lateness)
+           VALUES(?,?,?,?,?,?,?,?,?)""",
+        (message_id, account, peer, due_at or now, prompt, confirmation, target, interval, max_lateness),
     )
     store.db.execute("UPDATE message_work SET state='completed',updated_at=? WHERE message_id=?", (now, message_id))
 
@@ -203,6 +323,21 @@ def schedule_attachment(store, due_at, text, attachment_id, key):
         return identifier
 
 
+def record_run(store, task, outcome, message_id=None):
+    store.db.execute("""
+        INSERT INTO wechat_schedule_runs(schedule_id,due_at,target,message_id,outcome) VALUES(?,?,?,?,?)
+    """, (task["message_id"], task["due_at"], task["target"], message_id, outcome))
+
+
+def advance(store, task, now):
+    interval = task["interval_seconds"]
+    if interval:
+        next_due = task["due_at"] + (int((now - task["due_at"]) // interval) + 1) * interval
+        store.db.execute("UPDATE wechat_scheduled_tasks SET due_at=? WHERE message_id=?", (next_due, task["message_id"]))
+    else:
+        store.db.execute("DELETE FROM wechat_scheduled_tasks WHERE message_id=?", (task["message_id"],))
+
+
 def tick(store):
     from .store import _opaque_id
 
@@ -214,11 +349,21 @@ def tick(store):
         now = store.clock()
         codex_enabled = bool(getattr(store, "dotsandcodex_enabled", False))
         task = store.db.execute("""
+            SELECT * FROM wechat_scheduled_tasks WHERE account=? AND peer=? AND confirmed=0 AND prompt IS NULL
+            ORDER BY rowid LIMIT 1
+        """, owner).fetchone()
+        # Process control replies independently of blocked due deliveries.
+        if task is None:
+            task = store.db.execute("""
             SELECT * FROM wechat_scheduled_tasks WHERE account=? AND peer=? AND confirmed=1 AND due_at<=?
-            AND (target!='codex' OR ?)
+            AND (target!='codex' OR ? OR (max_lateness IS NOT NULL AND due_at+max_lateness<?))
             ORDER BY due_at,rowid LIMIT 1
-        """, (*owner, now, codex_enabled)).fetchone()
-        if task and task["target"] != "attachment":
+            """, (*owner, now, codex_enabled, now)).fetchone()
+        if task and task["confirmed"] and task["max_lateness"] is not None and now - task["due_at"] > task["max_lateness"]:
+            record_run(store, task, "expired")
+            advance(store, task, now)
+            return True
+        if task and task["confirmed"] and task["target"] != "attachment":
             source = "wechat-scheduled:" + task["message_id"]
             interval = task["interval_seconds"]
             if interval:
@@ -230,17 +375,16 @@ def tick(store):
                 VALUES(?,?,?,?,?,?,NULL)
             """, (message_id, *owner, source, text, now))
             store._ensure_work(message_id)
+            record_run(store, task, "dispatched", message_id)
             if task["target"] == "codex":
                 from . import codex_queue
 
                 prompt = task["prompt"]
                 codex_queue.enqueue(store, message_id, prompt, False, limits=codex_queue.is_limits_query(prompt),
-                                    generate=codex_queue.image_generation_prompt(prompt) is not None)
-            if interval:
-                next_due = task["due_at"] + (int((now - task["due_at"]) // interval) + 1) * interval
-                store.db.execute("UPDATE wechat_scheduled_tasks SET due_at=? WHERE message_id=?", (next_due, task["message_id"]))
-            else:
-                store.db.execute("DELETE FROM wechat_scheduled_tasks WHERE message_id=?", (task["message_id"],))
+                                    generate=codex_queue.image_generation_prompt(prompt) is not None,
+                                    track_limits=True, expires_at=(task["due_at"] + task["max_lateness"]
+                                                                  if task["max_lateness"] is not None else None))
+            advance(store, task, now)
             return True
         if task is None:
             task = store.db.execute("""
@@ -262,13 +406,23 @@ def tick(store):
 
 
 def send_prepared_attachment(store, task):
+    from .errors import BridgeError
+
     message_id = task["message_id"]
     with store.lock:
         # Cancellation and release must not cross between the check and queuing the reply.
         if not store.db.execute("SELECT 1 FROM wechat_scheduled_tasks WHERE message_id=?", (message_id,)).fetchone():
             return False
-        store.queue_reply(message_id, task["prompt"], reply_key="wechat-scheduled-image",
-                          attachment_id=task["attachment_id"], notice=True)
+        outcome = "released"
+        try:
+            store.queue_reply(message_id, task["prompt"], reply_key="wechat-scheduled-image",
+                              attachment_id=task["attachment_id"], notice=True)
+        except BridgeError as error:
+            attachment = store.db.execute("SELECT status FROM attachments WHERE id=?", (task["attachment_id"],)).fetchone()
+            if error.code != "unknown_owner_attachment" and (not attachment or attachment["status"] not in ("expired", "failed")):
+                raise
+            outcome = "attachment_failed"
         with store._transaction():
-            store.db.execute("DELETE FROM wechat_scheduled_tasks WHERE message_id=?", (message_id,))
+            record_run(store, task, outcome, message_id)
+            advance(store, task, store.clock())
     return True

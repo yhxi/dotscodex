@@ -1,15 +1,101 @@
 import importlib.util
 import io
+import os
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 
 HAS_UPSTREAM = importlib.util.find_spec("wechat_dot_bridge") is not None
+if not HAS_UPSTREAM and os.environ.get("DOTSANDCODEX_REQUIRE_BRIDGE_TESTS") == "1":
+    raise RuntimeError("Bridge integration tests require the prepared wechat2dot package")
 
 
 @unittest.skipUnless(HAS_UPSTREAM, "requires the pinned, prepared wechat2dot checkout")
 class BridgeTests(unittest.TestCase):
+    def test_expired_attachment_releases_schedule_and_status_query(self):
+        from PIL import Image
+        from wechat_dot_bridge import wechat_schedule
+        from wechat_dot_bridge.artifacts import stage_bytes
+        from wechat_dot_bridge.store import Store
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as directory, closing(Store(Path(directory) / "state", clock=lambda: now)) as store:
+            store.import_binding(dict(id="account", owner="owner", token="token", base_url="https://ilinkai.weixin.qq.com"))
+            store.set_enabled(True)
+            wechat_schedule.setup(store)
+            store.wechat_schedule_enabled = True
+            picture = io.BytesIO()
+            Image.new("RGB", (16, 16)).save(picture, format="PNG")
+            attachment = stage_bytes(store, picture.getvalue(), "fixture.png", "image")["attachment_id"]
+            scheduled = wechat_schedule.schedule_attachment(store, now + 8 * 86400, "fixture", attachment, "fixture")
+            now += 8 * 86400
+            store.cleanup_media()
+            self.assertTrue(wechat_schedule.tick(store))
+            store.ingest("account", [dict(peer="owner", source_id="query", context_token="new", created_at=now,
+                                          text=f"/任务 {wechat_schedule.schedule_code(scheduled)}")], "1")
+            self.assertTrue(wechat_schedule.tick(store))
+            reply = store.db.execute("SELECT text FROM replies").fetchone()[0]
+            self.assertIn("附件已失效", reply)
+            self.assertFalse(wechat_schedule.tick(store))
+
+    def test_project_limit_cancel_result_and_durable_bridge_recovery(self):
+        from wechat_dot_bridge import codex_queue, wechat_schedule
+        from wechat_dot_bridge.store import Store
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as directory, closing(Store(Path(directory) / "state", clock=lambda: now)) as store:
+            store.import_binding(dict(id="account", owner="owner", token="token", base_url="https://ilinkai.weixin.qq.com"))
+            store.set_enabled(True)
+            codex_queue.setup(store)
+            wechat_schedule.setup(store)
+            store.dotsandcodex_enabled = True
+            store.wechat_schedule_enabled = True
+            limit = codex_queue.LANE_CAPACITY["project"]
+            for number in range(limit + 1):
+                store.ingest("account", [dict(peer="owner", source_id=str(number), context_token=str(number),
+                                              created_at=now, text="/codex read README")], str(number))
+            waiting = store.db.execute("SELECT message_id FROM dotsandcodex_jobs WHERE state='waiting' ORDER BY rowid").fetchall()
+            self.assertEqual(len(waiting), limit)
+            self.assertTrue(codex_queue.tick(store, lane="quick"))
+            self.assertIn("队列已满", store.db.execute("SELECT text FROM replies").fetchone()[0])
+            code = codex_queue.task_code(waiting[1][0])
+            with store._transaction():
+                self.assertIn("已取消", codex_queue.task_action(store, "account", "owner", code, "cancel_run"))
+            first = waiting[0][0]
+            attempts = []
+
+            def execute(job):
+                attempts.append(job["message_id"])
+                return ("finished", "saved reply") if len(attempts) == 2 else None
+
+            self.assertFalse(codex_queue.tick(store, lane="project", execute_job=execute))
+            codex_queue.recover(store)
+            self.assertTrue(codex_queue.tick(store, lane="project", execute_job=execute))
+            self.assertEqual(attempts, [first, first])
+            self.assertIn("saved reply", codex_queue.task_action(store, "account", "owner", codex_queue.task_code(first), "result"))
+
+    def test_codex_schedule_checks_expiry_after_dispatch(self):
+        from wechat_dot_bridge import codex_queue, wechat_schedule
+        from wechat_dot_bridge.store import Store
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as directory, closing(Store(Path(directory) / "state", clock=lambda: now)) as store:
+            store.import_binding(dict(id="account", owner="owner", token="token", base_url="https://ilinkai.weixin.qq.com"))
+            store.set_enabled(True)
+            codex_queue.setup(store)
+            wechat_schedule.setup(store)
+            store.dotsandcodex_enabled = True
+            store.wechat_schedule_enabled = True
+            store.ingest("account", [dict(peer="owner", source_id="schedule", context_token="context", created_at=now,
+                                          text="/定时 1分钟 c 检查项目；逾期 1 分钟跳过")], "1")
+            self.assertTrue(wechat_schedule.tick(store))
+            now += 60
+            self.assertTrue(wechat_schedule.tick(store))
+            now += 61
+            self.assertTrue(codex_queue.tick(store, lane="project", execute_job=lambda _: self.fail("expired job ran")))
+            self.assertEqual(store.db.execute("SELECT outcome FROM codex_task_runs").fetchone()[0], "expired")
+
     def test_prepared_image_is_queued_once_when_due(self):
         from PIL import Image
         from wechat_dot_bridge import wechat_schedule
@@ -83,6 +169,103 @@ class BridgeTests(unittest.TestCase):
             code = wechat_schedule.schedule_code(weekly["message_id"])
             store.ingest("account", [dict(common, source_id="cancel", text=f"/定时 取消 {code}", created_at=now)], "2")
             self.assertIn("没有待执行任务", wechat_schedule.list_tasks(store, "account", "owner"))
+
+    def test_original_schedule_code_tracks_expiry_timeout_and_wechat_status_after_restart(self):
+        from wechat_dot_bridge import codex_queue, wechat_schedule
+        from wechat_dot_bridge.store import Store
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve() / "state"
+            with closing(Store(state, clock=lambda: now)) as store:
+                store.import_binding(dict(id="account", owner="owner", token="token",
+                                          base_url="https://ilinkai.weixin.qq.com"))
+                store.set_enabled(True)
+                codex_queue.setup(store)
+                wechat_schedule.setup(store)
+                store.dotsandcodex_enabled = True
+                store.wechat_schedule_enabled = True
+                common = dict(peer="owner", context_token="context", created_at=now)
+                store.ingest("account", [
+                    dict(common, source_id="briefing", text="/定时 1分钟 给我发早报；逾期 1 分钟跳过"),
+                    dict(common, source_id="project", text="/定时 1分钟 c 检查项目；逾期补跑"),
+                ], "1")
+                expired, project = (row[0] for row in store.db.execute("SELECT id FROM messages ORDER BY rowid"))
+                project_code = wechat_schedule.schedule_code(project)
+                self.assertTrue(wechat_schedule.tick(store))
+                self.assertTrue(wechat_schedule.tick(store))
+                self.assertIn("等待触发", wechat_schedule.status_text(store, "account", "owner", project_code))
+
+            now += 121
+            with closing(Store(state, clock=lambda: now)) as store:
+                codex_queue.setup(store)
+                wechat_schedule.setup(store)
+                store.dotsandcodex_enabled = True
+                store.wechat_schedule_enabled = True
+                self.assertTrue(wechat_schedule.tick(store))
+                self.assertTrue(wechat_schedule.tick(store))
+                self.assertFalse(wechat_schedule.tick(store))
+                self.assertEqual(store.list_pending(), [])
+                self.assertIn("已过期跳过", wechat_schedule.status_text(store, "account", "owner",
+                                                                  wechat_schedule.schedule_code(expired)))
+                self.assertIn("排队中", wechat_schedule.status_text(store, "account", "owner", project_code))
+
+                def execute(prompt):
+                    self.assertEqual(prompt, "检查项目")
+                    self.assertIn("执行中", wechat_schedule.status_text(store, "account", "owner", project_code))
+                    return codex_queue.TIMEOUT + "\n新增 partial.txt"
+
+                self.assertTrue(codex_queue.tick(store, execute))
+                run = store.db.execute("SELECT message_id,reply_id FROM codex_task_runs").fetchone()
+                result = store.db.execute("SELECT text FROM replies WHERE client_id=?", (run["reply_id"],)).fetchone()
+                self.assertIn("任务编号：" + project_code, result["text"])
+                self.assertIn("新增 partial.txt", result["text"])
+                for delivery, label in (("failed", "发送失败"), ("uncertain", "送达待核对"), ("accepted", "微信接口已接收")):
+                    store.db.execute("UPDATE replies SET status=? WHERE client_id=?", (delivery, run["reply_id"]))
+                    status = wechat_schedule.status_text(store, "account", "owner", project_code)
+                    self.assertIn("执行超时 · " + label, status)
+                store.ingest("account", [dict(common, source_id="query", text=f"/任务 {project_code}",
+                                              created_at=now)], "2")
+                query = store.db.execute("SELECT id FROM messages WHERE source_id='query'").fetchone()[0]
+                self.assertTrue(wechat_schedule.tick(store))
+                reply = store.db.execute("SELECT text FROM replies WHERE message_id=?", (query,)).fetchone()
+                self.assertIn("执行超时 · 微信接口已接收", reply["text"])
+                self.assertIsNone(wechat_schedule.status_text(store, "account", "other", project_code))
+
+    def test_pending_schedule_survives_history_cleanup_without_codex(self):
+        from wechat_dot_bridge import wechat_schedule
+        from wechat_dot_bridge.maintenance import cleanup_history
+        from wechat_dot_bridge.store import Store
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as directory, closing(
+            Store(Path(directory).resolve() / "state", clock=lambda: now)
+        ) as store:
+            store.import_binding(dict(id="account", owner="owner", token="token",
+                                      base_url="https://ilinkai.weixin.qq.com"))
+            store.set_enabled(True)
+            wechat_schedule.setup(store)
+            store.wechat_schedule_enabled = True
+            store.ingest("account", [dict(peer="owner", context_token="old", created_at=now,
+                                          source_id="schedule", text="/定时 4320分钟 给我发进度")], "1")
+            original = store.db.execute("SELECT id FROM messages WHERE source_id='schedule'").fetchone()[0]
+            self.assertTrue(wechat_schedule.tick(store))
+            store.db.execute("UPDATE replies SET status='accepted' WHERE message_id=?", (original,))
+            now += 2 * 86400
+            store.ingest("account", [dict(peer="owner", context_token="new", created_at=now,
+                                          source_id="query", text=f"/任务 {wechat_schedule.schedule_code(original)}")], "2")
+            cleanup_history(store, days=1, apply=True)
+            self.assertTrue(store.db.execute("SELECT 1 FROM messages WHERE id=?", (original,)).fetchone())
+            self.assertTrue(wechat_schedule.tick(store))
+            reply = store.db.execute("""SELECT r.text FROM replies r JOIN messages m ON m.id=r.message_id
+                                        WHERE m.source_id='query'""").fetchone()
+            self.assertIn("等待触发", reply["text"])
+            now += 86400
+            self.assertTrue(wechat_schedule.tick(store))
+            dot, = store.list_pending()
+            store.queue_reply(dot["message_id"], "进度已整理")
+            status = wechat_schedule.status_text(store, "account", "owner", wechat_schedule.schedule_code(original))
+            self.assertIn("执行完成 · 等待发送", status)
 
     def test_generated_image_is_sent_as_an_attachment(self):
         from PIL import Image

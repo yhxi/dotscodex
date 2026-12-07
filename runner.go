@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"log"
 	"net"
@@ -18,15 +19,22 @@ import (
 )
 
 const (
-	codexModel  = "gpt-6.2-sol"
-	codexEffort = `model_reasoning_effort="medium"`
-	maxReply    = 28000
+	codexModel        = "gpt-6.2-sol"
+	codexEffort       = `model_reasoning_effort="medium"`
+	maxReply          = 28000
+	mediaTimeout      = 3 * time.Minute
+	maxProjectTimeout = 30 * time.Minute
 )
 
 func main() {
 	workspace := flag.String("workspace", "", "absolute path to the local project")
 	codex := flag.String("codex", "/usr/local/bin/codex", "absolute path to Codex CLI")
+	projectTimeout := flag.Duration("project-timeout", maxProjectTimeout, "maximum time for a project task (up to 30m)")
+	jobsDir := flag.String("jobs-dir", "", "private directory for durable job receipts")
 	flag.Parse()
+	if *projectTimeout <= 0 || *projectTimeout > maxProjectTimeout {
+		log.Fatal("project-timeout must be positive and at most 30 minutes")
+	}
 	if info, err := os.Stat(*workspace); err != nil || !info.IsDir() {
 		log.Fatal("a project directory is required")
 	}
@@ -40,10 +48,28 @@ func main() {
 		log.Fatal(err)
 	}
 	defer listener.Close()
+	if *jobsDir != "" {
+		if err := os.MkdirAll(*jobsDir, 0700); err != nil {
+			log.Fatal("cannot initialize durable job directory")
+		}
+	}
+	server := http.Server{
+		Handler:     runnerHandler(*workspace, *codex, *jobsDir, *projectTimeout),
+		ReadTimeout: 10 * time.Second, WriteTimeout: 185 * time.Second,
+	}
+	log.Fatal(server.Serve(listener))
+}
+
+func runnerHandler(workspace, codex, jobsDir string, projectTimeout time.Duration) http.Handler {
 	slots := make(chan struct{}, 1)
+	visionSlots := make(chan struct{}, 1)
 	imageSlots := make(chan struct{}, 1)
 	limitSlots := make(chan struct{}, 1)
 	mux := http.NewServeMux()
+	if jobsDir != "" {
+		jobs := &runnerJobs{dir: jobsDir, executable: codex, workspace: workspace, timeout: projectTimeout, slots: slots}
+		mux.HandleFunc("POST /jobs/{id}", jobs.handle)
+	}
 	mux.HandleFunc("POST /image", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Prompt string `json:"prompt"`
@@ -60,9 +86,9 @@ func main() {
 			http.Error(w, "busy", http.StatusTooManyRequests)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(r.Context(), mediaTimeout)
 		defer cancel()
-		image, err := generateCodexImage(ctx, *codex, *workspace, body.Prompt)
+		image, err := generateCodexImage(ctx, codex, workspace, body.Prompt)
 		if err != nil {
 			log.Print("Codex image generation request failed")
 			http.Error(w, "Codex image generation failed", http.StatusBadGateway)
@@ -81,7 +107,7 @@ func main() {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
-		limits, err := readCodexLimits(ctx, *codex, *workspace)
+		limits, err := readCodexLimits(ctx, codex, workspace)
 		if err != nil {
 			http.Error(w, "Codex limits unavailable", http.StatusBadGateway)
 			return
@@ -103,26 +129,49 @@ func main() {
 			http.Error(w, "invalid image", http.StatusBadRequest)
 			return
 		}
+		requestSlots := slots
+		if len(body.Image) > 0 {
+			requestSlots = visionSlots
+		}
 		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
+		case requestSlots <- struct{}{}:
+			defer func() { <-requestSlots }()
 		default:
 			http.Error(w, "busy", http.StatusTooManyRequests)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		timeout := mediaTimeout
+		if len(body.Image) == 0 {
+			timeout = projectTimeout
+			if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 30*time.Second)); err != nil {
+				log.Print("could not extend the project response deadline")
+				http.Error(w, "project response deadline unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		var reply string
 		var err error
 		if len(body.Image) > 0 {
-			reply, err = answerImage(ctx, *codex, *workspace, body.Prompt, body.Image)
+			reply, err = answerImage(ctx, codex, workspace, body.Prompt, body.Image)
 		} else {
-			reply, err = runCodexProject(ctx, *codex, *workspace, body.Prompt)
+			reply, err = runCodexProject(ctx, codex, workspace, body.Prompt)
 		}
-		if err != nil {
+		status := http.StatusOK
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+			log.Print("Codex request timed out")
+			if reply == "" {
+				reply = "执行时间超过上限。"
+			}
+		} else if err != nil {
+			status = http.StatusBadGateway
 			log.Print("Codex request failed; verify CLI login and sandbox")
-			http.Error(w, "codex failed", http.StatusBadGateway)
-			return
+			if reply == "" {
+				http.Error(w, "codex failed", status)
+				return
+			}
 		}
 		if len(reply) > maxReply {
 			reply = reply[:maxReply]
@@ -132,12 +181,10 @@ func main() {
 			reply += "\n[回复过长，已截断]"
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]string{"reply": reply})
 	})
-	server := http.Server{
-		Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 185 * time.Second,
-	}
-	log.Fatal(server.Serve(listener))
+	return mux
 }
 
 func answerImage(ctx context.Context, executable, workspace, question string, image []byte) (string, error) {

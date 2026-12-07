@@ -5,7 +5,7 @@ After=network-online.target
 [Service]
 User=dotscodex
 Group=dotscodex
-ExecStart=/opt/DotsandCodex/bin/dotsandcodex-runner -workspace /srv/dotscodex/project -codex /usr/local/bin/codex
+ExecStart=/opt/DotsandCodex/bin/dotsandcodex-runner -workspace /srv/dotscodex/project -codex /usr/local/bin/codex -jobs-dir /var/lib/dotscodex/jobs
 Environment=HOME=/var/lib/dotscodex CODEX_HOME=/var/lib/dotscodex/.codex
 UnsetEnvironment=OPENAI_API_KEY
 StateDirectory=dotscodex

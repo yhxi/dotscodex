@@ -3,11 +3,11 @@
 import argparse
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DOT_REV = "c7d920fc4a7db697e1ebb08b81843cdd51a4cb11"
-WECLAW_REV = "d1d9519b37c1c5b6fff6c266513f63a9294926e9"
 
 
 def checkout(name, repo, revision):
@@ -38,7 +38,9 @@ def patch_bridge(directory):
                     raise BridgeError("inbox_full")
                 if getattr(self, "dotsandcodex_enabled", False):
                     from . import codex_queue
-                    status_code = codex_queue.task_status_code(text) if not refs and not quotes else None
+                    status_code = (codex_queue.task_status_code(text)
+                                   if not refs and not quotes and not getattr(self, "wechat_schedule_enabled", False)
+                                   else None)
                     limits = not refs and not quotes and codex_queue.is_limits_query(text)
                     generation = codex_queue.image_generation_prompt(text) if not refs and not quotes else None
                     prompt = "" if limits else codex_queue.route(text)
@@ -76,17 +78,17 @@ def patch_bridge(directory):
     replace_once(
         cli,
         '    wakes = {name: anyio.Event() for name in ("send", "event", "media", "typing")}\n',
-        '    wakes = {name: anyio.Event() for name in ("send", "event", "media", "typing", "codex", "limits", "image-jobs")}\n',
+        '    wakes = {name: anyio.Event() for name in ("send", "event", "media", "typing", "codex", "vision", "limits", "image-jobs")}\n',
     )
     replace_once(
         cli,
         '                            notify("media", "event", "typing")\n',
-        '                            notify("media", "event", "typing", "codex", "limits", "image-jobs")\n',
+        '                            notify("media", "event", "typing", "codex", "vision", "limits", "image-jobs")\n',
     )
     replace_once(
         cli,
         '                elif name == "event" and result:\n',
-        '''                elif name in ("codex", "limits", "image-jobs", "codex-progress") and result:
+        '''                elif name in ("codex", "vision", "limits", "image-jobs", "codex-progress") and result:
                     notify("send")
                     delay = 0
                 elif name == "event" and result:
@@ -102,10 +104,13 @@ def patch_bridge(directory):
                 def process_codex():
                     return codex_queue.tick(
                         store,
-                        execute=lambda prompt: codex_queue.request_codex(runner_socket, prompt),
-                        view_image=lambda prompt, image: codex_queue.request_codex(runner_socket, prompt, image),
+                        execute_job=lambda job: codex_queue.request_project_job(runner_socket, job),
                         lane="project",
                     )
+                def process_vision():
+                    return codex_queue.tick(store,
+                                            view_image=lambda prompt, image: codex_queue.request_codex(runner_socket, prompt, image),
+                                            lane="vision")
                 def process_limits():
                     return codex_queue.tick(store, get_limits=lambda: codex_queue.request_limits(runner_socket),
                                             lane="quick")
@@ -114,6 +119,7 @@ def patch_bridge(directory):
                                             generate_image=lambda prompt: codex_queue.request_generated_image(runner_socket, prompt),
                                             lane="image")
                 tasks.start_soon(worker, "codex", process_codex)
+                tasks.start_soon(worker, "vision", process_vision)
                 tasks.start_soon(worker, "limits", process_limits)
                 tasks.start_soon(worker, "image-jobs", process_images)
                 tasks.start_soon(worker, "codex-progress", lambda: codex_queue.queue_progress(store), 1)
@@ -134,6 +140,26 @@ def patch_bridge(directory):
 
 def patch_scheduling(directory):
     shutil.copyfile(ROOT / "wechat_schedule.py", directory / "wechat_schedule.py")
+    replace_once(
+        directory / "maintenance.py",
+        '    rows = store.db.execute("""SELECT m.id FROM messages m\n',
+        '''    if _table(store, "wechat_scheduled_tasks"):
+        event_filter += """ AND NOT EXISTS (SELECT 1 FROM wechat_scheduled_tasks s
+            WHERE s.message_id=m.id AND s.prompt IS NOT NULL)"""
+    schedule_params = ()
+    if _table(store, "wechat_schedule_runs"):
+        event_filter += """ AND NOT EXISTS (SELECT 1 FROM wechat_schedule_runs h
+            JOIN messages occurrence ON occurrence.id=h.message_id
+            WHERE h.schedule_id=m.id AND occurrence.created_at>=?)"""
+        schedule_params = (cutoff,)
+    rows = store.db.execute("""SELECT m.id FROM messages m
+''',
+    )
+    replace_once(
+        directory / "maintenance.py",
+        "        (cutoff, cutoff, store.clock(), cutoff, HISTORY_BATCH)).fetchall()\n",
+        "        (cutoff, cutoff, store.clock(), cutoff, *schedule_params, HISTORY_BATCH)).fetchall()\n",
+    )
     replace_once(
         directory / "store.py",
         "                from .message_format import partial_quote\n",
@@ -159,7 +185,7 @@ def patch_scheduling(directory):
         cli,
         '                elif name == "media" and result:\n',
         '''                elif name == "schedule" and result:
-                    notify("send", "event", "codex", "limits", "image-jobs")
+                    notify("send", "event", "codex", "vision", "limits", "image-jobs")
                     delay = 0
                 elif name == "media" and result:
 ''',
@@ -174,13 +200,28 @@ def patch_scheduling(directory):
     )
     replace_once(
         cli,
-        "        events = Events(store, allowed_hosts=hosts, proxy=callback_proxy, dns=callback_dns)\n",
+        "        store.recover_work()\n",
         '''        from . import wechat_schedule
         wechat_schedule.setup(store)
         store.wechat_schedule_enabled = True
-        events = Events(store, allowed_hosts=hosts, proxy=callback_proxy, dns=callback_dns)
+        store.recover_work()
 ''',
     )
+
+
+def prepare_bridge(dot):
+    package = dot / "wechat_dot_bridge"
+    with tempfile.TemporaryDirectory(prefix="dotsandcodex-patch-") as directory:
+        staged = Path(directory)
+        for name in ("cli.py", "maintenance.py", "store.py"):
+            original = subprocess.check_output(["git", "show", f"{DOT_REV}:wechat_dot_bridge/{name}"], cwd=dot)
+            (staged / name).write_bytes(original)
+        patch_bridge(staged)
+        patch_scheduling(staged)
+        for source in staged.iterdir():
+            temporary = package / (source.name + ".tmp")
+            shutil.copyfile(source, temporary)
+            temporary.replace(package / source.name)
 
 
 def main():
@@ -190,22 +231,14 @@ def main():
     args = parser.parse_args()
 
     dot = checkout("wechat2dot", "https://github.com/AndreLYL/wechat2dot.git", DOT_REV)
-    patch_bridge(dot / "wechat_dot_bridge")
-    patch_scheduling(dot / "wechat_dot_bridge")
+    prepare_bridge(dot)
     subprocess.run(["uv", "sync", "--frozen", "--extra", "setup", "--directory", dot], check=True)
     if args.bridge_only:
         return
 
-    weclaw = checkout("weclaw", "https://github.com/Tespera/weclaw.git", WECLAW_REV)
-    command = weclaw / "cmd" / "dotsandcodex"
-    command.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / "runner.go", command / "main.go")
-    shutil.copyfile(ROOT / "codex_limits.go", command / "codex_limits.go")
-    shutil.copyfile(ROOT / "codex_imagegen.go", command / "codex_imagegen.go")
-    shutil.copyfile(ROOT / "codex_task.go", command / "codex_task.go")
     binary = ROOT / "bin" / "dotsandcodex-runner"
     binary.parent.mkdir(exist_ok=True)
-    subprocess.run(["go", "build", "-o", binary, "./cmd/dotsandcodex"], cwd=weclaw, check=True)
+    subprocess.run(["go", "build", "-o", binary, "."], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":
