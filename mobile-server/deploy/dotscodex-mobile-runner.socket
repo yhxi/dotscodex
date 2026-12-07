@@ -1,0 +1,12 @@
+[Unit]
+Description=Private Codex runner for the Dots & Codex mobile app
+
+[Socket]
+ListenStream=/run/dotscodex-mobile-runner.sock
+SocketUser=root
+SocketGroup=dotscodex-mobile
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

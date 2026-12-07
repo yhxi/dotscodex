@@ -1,0 +1,20 @@
+[Unit]
+Description=Codex worker for the Dots & Codex mobile app
+After=network-online.target
+
+[Service]
+User=dotscodex-mobile-runner
+Group=dotscodex-mobile-runner
+StateDirectory=dotscodex-mobile-runner
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/dotscodex-mobile-runner CODEX_HOME=/var/lib/dotscodex-mobile-runner/.codex
+Environment=MOBILE_CODEX_CLI=/usr/local/bin/codex
+Environment=MOBILE_CODEX_WORKSPACE=/srv/dotscodex-mobile/project
+EnvironmentFile=-/etc/dotscodex-mobile-projects.env
+ExecStart=/usr/bin/python3 /opt/DotsCodexMobile/mobile-server/stream_runner.py
+UnsetEnvironment=OPENAI_API_KEY
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/srv/dotscodex-mobile/project
+UMask=0077

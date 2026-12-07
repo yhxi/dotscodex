@@ -15,3 +15,7 @@
 在 Linux 上运行 `python3 prepare.py` 准备环境。服务配置在 [systemd](systemd/)。
 
 完整命令、安装步骤和回滚说明见[服务端使用与部署](DEPLOYMENT.md)。
+
+## 鸿蒙客户端
+
+[鸿蒙客户端安装与部署](README.mobile.md) · [下载发布包](https://github.com/yhxi/dotscodex/releases)

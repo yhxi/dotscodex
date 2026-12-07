@@ -1,0 +1,21 @@
+[Unit]
+Description=Dots & Codex mobile API and private DOT plugin
+After=network-online.target dotscodex-mobile-runner.socket
+Wants=network-online.target dotscodex-mobile-runner.socket
+
+[Service]
+User=dotscodex-mobile
+Group=dotscodex-mobile
+StateDirectory=dotscodex-mobile
+StateDirectoryMode=0700
+EnvironmentFile=/etc/dotscodex-mobile.env
+ExecStart=/usr/bin/python3 /opt/DotsCodexMobile/mobile-server/gateway.py --db /var/lib/dotscodex-mobile/mobile.sqlite3
+Restart=on-failure
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
