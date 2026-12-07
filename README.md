@@ -13,7 +13,7 @@
 
 只有 wechat2dot 轮询微信。Codex 走同机 Unix 套接字和独立工作队列，由另一 Linux 账户运行。第一版的 `/codex` 是独立的文字请求，固定项目目录、只读沙箱。小D沿用原有会话、订阅和授权。项目锁定两个上游的提交，安装时获取源码并添加分流，保留上游各自的 MIT 许可证。
 
-## 在新加坡 VPS 上安装
+## VPS 上安装
 
 先准备 Linux systemd、Git、Python 3.11+、uv、Go（以 WeClaw 锁定的 go.mod 为准）与官方 Codex CLI。已有新加坡桥接的用户按以下迁移路径操作。全新绑定先参考 [wechat2dot 官方模式](https://github.com/AndreLYL/wechat2dot/blob/c7d920fc4a7db697e1ebb08b81843cdd51a4cb11/docs/GETTING_STARTED.md)。
 
