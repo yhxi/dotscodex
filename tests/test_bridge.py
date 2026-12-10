@@ -13,6 +13,43 @@ if not HAS_UPSTREAM and os.environ.get("DOTSANDCODEX_REQUIRE_BRIDGE_TESTS") == "
 
 @unittest.skipUnless(HAS_UPSTREAM, "requires the pinned, prepared wechat2dot checkout")
 class BridgeTests(unittest.TestCase):
+    def test_latency_summary_separates_image_work_and_uses_last_final_part(self):
+        from wechat_dot_bridge.store import Store
+        from wechat_dot_bridge.timing import record
+        from wechat_dot_bridge.wechat_latency import summarize
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as directory, closing(Store(Path(directory) / "state", clock=lambda: now)) as store:
+            store.import_binding(dict(id="account", owner="owner", token="token", base_url="https://ilinkai.weixin.qq.com"))
+            store.set_enabled(True)
+            common = dict(peer="owner", context_token="context", created_at=now, received_at=now)
+            store.ingest("account", [
+                dict(common, source_id="plain", text="我的普通消息"),
+                dict(common, source_id="image", text="[微信图片]", attachments=[{"kind": "image", "name": "fixture.png"}]),
+                dict(common, source_id="edit", text="把这张图背景换成蓝色"),
+            ], "1")
+            ids = [row["id"] for row in store.db.execute("SELECT id FROM messages ORDER BY rowid")]
+            for mid in ids:
+                record(store, mid, "event_start", at=now + 1)
+                record(store, mid, "event_result", at=now + 2, outcome="acknowledged")
+                record(store, mid, "read_dispatch", at=now + 4)
+            store.record_tool_call("list_pending_weixin_messages", None, "ok", started_at=now + 3)
+            plain = ids[0]
+            receipt = store.queue_reply(plain, "已回复", reply_key="fixture")
+            reply_id = receipt["reply_id"]
+            store.db.execute("UPDATE replies SET status='accepted' WHERE client_id=?", (reply_id,))
+            record(store, plain, "weixin_accepted", at=now + 5, outcome="accepted", reply_id=reply_id)
+            record(store, plain, "weixin_accepted", at=now + 6, outcome="accepted", reply_id=reply_id)
+
+            result = summarize(store)
+            for kind in ("text", "image_read", "image_edit"):
+                self.assertEqual(result["groups"][kind]["messages"], 1)
+            text = result["groups"]["text"]["phase_ms"]
+            self.assertEqual(text["receive_to_first_accept"], {"n": 1, "p50": 5000, "p90": 5000})
+            self.assertEqual(text["receive_to_final_accept"], {"n": 1, "p50": 6000, "p90": 6000})
+            self.assertEqual(result["text_before_read"]["unlinked_tool_calls_in_windows"], {"list_pending_weixin_messages": 1})
+            self.assertNotIn("我的普通消息", str(result))
+
     def test_expired_attachment_releases_schedule_and_status_query(self):
         from PIL import Image
         from wechat_dot_bridge import wechat_schedule
@@ -281,7 +318,7 @@ class BridgeTests(unittest.TestCase):
             codex_queue.setup(store)
             store.dotsandcodex_enabled = True
             prompt = "给我生成一张下雪的图片"
-            store.ingest("account", [dict(peer="owner", source_id="generate", text=prompt,
+            store.ingest("account", [dict(peer="owner", source_id="generate", text="c " + prompt,
                                          context_token="context", created_at=1800000000)], "1")
             store.ingest("account", [dict(peer="owner", source_id="project", text="c 读取项目",
                                          context_token="context", created_at=1800000000.1)], "2")
@@ -306,55 +343,41 @@ class BridgeTests(unittest.TestCase):
             store.ingest("account", [dict(peer="owner", source_id="status", text=f"/任务 {code}",
                                          context_token="context", created_at=1800000000.2)], "3")
             self.assertTrue(codex_queue.tick(store, lane="quick"))
-            reply, = store.db.execute("SELECT text FROM replies WHERE text LIKE '【Codex 任务】%'").fetchone()
-            self.assertIn("生图 · 执行完成", reply)
+            reply, = store.db.execute("SELECT text FROM replies WHERE text LIKE '【任务状态】%'").fetchone()
+            self.assertIn("执行完成", reply)
+            self.assertIn("按你发来的指令生成图片", reply)
 
-    def test_short_image_followup_waits_for_out_of_order_photo(self):
-        from PIL import Image
+    def test_ordinary_messages_do_not_create_execution_tasks(self):
         from wechat_dot_bridge import codex_queue
         from wechat_dot_bridge.store import Store
 
         now = 1800000000
-        with tempfile.TemporaryDirectory() as directory, closing(
-            Store(Path(directory).resolve() / "state", clock=lambda: now)
-        ) as store:
-            store.import_binding(dict(id="account", owner="owner", token="token",
-                                      base_url="https://ilinkai.weixin.qq.com"))
+        with tempfile.TemporaryDirectory() as directory, closing(Store(Path(directory) / "state", clock=lambda: now)) as store:
+            store.import_binding(dict(id="account", owner="owner", token="token", base_url="https://ilinkai.weixin.qq.com"))
             store.set_enabled(True)
             codex_queue.setup(store)
             store.dotsandcodex_enabled = True
-            common = dict(peer="owner", context_token="context")
-            store.ingest("account", [dict(common, source_id="question", text="解读下", created_at=now)], "1")
-            self.assertEqual(store.list_pending(), [])
-            self.assertFalse(codex_queue.tick(store, lambda _: self.fail("too early")))
-            now += 1
-            store.ingest("account", [dict(common, source_id="photo", text="[微信图片]", created_at=now,
-                                         attachments=[{"kind": "image", "name": "photo.png"}])], "2")
-            self.assertFalse(codex_queue.tick(store, lambda _: self.fail("attachment still pending")))
-            now += 2
-            self.assertTrue(codex_queue.tick(store, lambda _: self.fail("only resolve the attachment")))
-            self.assertFalse(codex_queue.tick(store, lambda _: self.fail("attachment downloading")))
-            image = io.BytesIO()
-            Image.new("RGB", (10, 10), (255, 0, 0)).save(image, format="PNG")
-            store.finish_attachment(store.next_attachment()["id"], image.getvalue())
-            seen = []
+            common = dict(peer="owner", context_token="context", created_at=now)
+            store.ingest("account", [dict(common, source_id="question", text="解读下"),
+                                     dict(common, source_id="photo", text="[微信图片]",
+                                          attachments=[{"kind": "image", "name": "photo.png"}]),
+                                     dict(common, source_id="image-request", text="给我生成一张雪景图片"),
+                                     dict(common, source_id="limits", text="额度")], "1")
+            self.assertTrue(codex_queue.tick(store, get_limits=lambda: "额度查询成功", lane="quick"))
+            self.assertEqual(len(store.list_pending()), 3)
+            self.assertFalse(codex_queue.tick(store, lambda _: self.fail("ordinary input must not execute")))
+            store.ingest("account", [dict(common, source_id="explicit", text="c:给我生成一张雪景图片")], "2")
 
-            def answer(prompt, _image):
-                seen.append(prompt)
-                return "截图说明"
+            def fail(_prompt):
+                raise codex_queue.ImageTaskError("无法连接图片执行器。")
 
-            for _ in range(2):
-                self.assertTrue(codex_queue.tick(store, lambda _: self.fail("must use vision"), view_image=answer))
-            self.assertEqual(seen, [codex_queue.IMAGE_OVERVIEW_PROMPT, "解读下"])
+            self.assertTrue(codex_queue.tick(store, generate_image=fail, lane="image"))
+            status = codex_queue.task_status_text(store, store.get_binding(), "")
+            self.assertIn("内容：按你发来的指令生成图片", status)
+            self.assertIn("原因：无法连接图片执行器。", status)
+            self.assertIn("执行失败", status)
 
-            now += 200
-            store.ingest("account", [dict(common, source_id="no-photo", text="解释一下", created_at=now)], "3")
-            now += 3
-            self.assertTrue(codex_queue.tick(store, lambda _: self.fail("must go back to Dot")))
-            normal, = store.list_pending()
-            self.assertEqual(store.read_message(normal["message_id"])["text"], "解释一下")
-
-    def test_quoted_image_question_uses_that_attachment(self):
+    def test_quoted_image_question_stays_in_original_wechat_flow(self):
         from PIL import Image
         from wechat_dot_bridge import codex_queue
         from wechat_dot_bridge.store import Store
@@ -377,22 +400,15 @@ class BridgeTests(unittest.TestCase):
             store.finish_attachment(pending["id"], data.getvalue())
             store.ingest("account", [dict(common, source_id="followup", text="这里显示了什么？"),
                                      dict(common, source_id="message:chat", text="聊聊 GitHub"),
-                                     dict(common, source_id="quote", text="排第一的 APP 是什么？",
+                                     dict(common, source_id="quote", text="/codex 排第一的 APP 是什么？",
                                           quotes=[{"source_id": "chart-1"}]),
                                      dict(common, source_id="weather", text="今天深圳天气怎么样？"),
                                      dict(common, source_id="quote-text", text="这里显示了什么？",
                                           quotes=[{"source_id": "chat"}])], "2")
-            self.assertEqual(len(store.list_pending()), 3)
-            questions = []
-
-            def answer(prompt, image):
-                questions.append(prompt)
-                self.assertEqual(Image.open(io.BytesIO(image)).size, (10, 10))
-                return "图中榜首"
-
-            for _ in range(3):
-                self.assertTrue(codex_queue.tick(store, lambda _: self.fail("must use vision"), view_image=answer))
-            self.assertEqual(questions, [codex_queue.IMAGE_OVERVIEW_PROMPT, "这里显示了什么？", "排第一的 APP 是什么？"])
+            self.assertEqual(len(store.list_pending()), 6)
+            self.assertFalse(codex_queue.tick(store, lambda _: self.fail("quoted images stay in the default flow")))
+            quoted_id, = store.db.execute("SELECT id FROM messages WHERE source_id='quote'").fetchone()
+            self.assertEqual(store.attachment_metadata(quoted_id)[0]["attachment_id"], pending["id"])
 
     def test_wechat_request_runs_only_when_due_after_restart(self):
         from wechat_dot_bridge import wechat_schedule
@@ -432,10 +448,13 @@ class BridgeTests(unittest.TestCase):
                 store.close()
 
     def test_same_binding_for_dot_codex_and_proactive_briefing(self):
+        from datetime import datetime
+
         from wechat_dot_bridge import codex_queue
         from wechat_dot_bridge.store import Store
+        from wechat_dot_bridge.wechat_notification_info import BEIJING
 
-        now = 1800000000
+        now = datetime(2027, 1, 15, 8, tzinfo=BEIJING).timestamp()
         expires_at = now + 3600
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory).resolve() / "state"

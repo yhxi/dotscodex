@@ -3,7 +3,7 @@
 import base64
 import http.client
 import json
-import math
+import os
 import re
 import socket
 import time
@@ -20,7 +20,11 @@ GENERATION_FAILED = "【Codex】这次没能生成并回传图片，请稍后重
 VISION_FAILED = "图片暂时无法读取，请重新发送图片后再问。"
 INTERRUPTED = "【Codex】服务在任务完成前重启了。若任务可能写入文件，请先核对工作区，再决定是否重新提交。"
 FAILED = "【Codex】任务未完成。请检查 VPS 上的 Codex 登录和服务状态。"
-LIMITS_FAILED = "【Codex 额度】暂时无法读取。请检查 VPS 上的 Codex 是否已登录对应的 ChatGPT 账号。"
+LIMITS_FAILED = "【Codex 额度】查询服务暂不可用，请稍后再发「额度」。"
+LIMITS_TIMEOUT = "【Codex 额度】查询超时，请稍后再发「额度」。"
+LIMITS_LOGIN = "【Codex 额度】需要在 VPS 登录对应的 ChatGPT 账号后再查询。"
+LIMITS_BUSY = "【Codex 额度】查询服务正忙，请稍后再发「额度」。"
+LIMITS_HTTP_ERRORS = {401: LIMITS_LOGIN, 429: LIMITS_BUSY, 504: LIMITS_TIMEOUT}
 TIMEOUT = "【Codex】任务执行超时。项目任务可能已经写入文件，请先核对工作区。"
 OUTCOME_LABELS = {"failed": "执行失败", "interrupted": "执行中断", "timed_out": "执行超时"}
 OUTCOME_LABELS.update(expired="已过期跳过", cancelled="已取消", rejected="队列已满")
@@ -32,19 +36,7 @@ LANE_CAPACITY = {"project": 8, "vision": 8, "image": 4, "quick": 8}
 LANE_SQL = "CASE WHEN j.kind IN ('limits','status') THEN 'quick' WHEN j.kind='image_generation' THEN 'image' WHEN j.kind IN ('vision','vision_auto') THEN 'vision' ELSE 'project' END"
 EXPIRED = "【Codex】超过预约截止时间，已跳过。"
 SHORT_COMMAND = re.compile(r"c(?::(?![/\\])|：|\s+)(.*)", re.DOTALL)
-IMAGE_QUESTION = re.compile(
-    r"这张|这幅|这个图|图片|截图|上图|图里|图中|图上|这个内容|排第一|榜首|"
-    r"(?:这里|这儿|上面|这一页|这页|这个|这).{0,12}(?:什么|什么意思|怎么读|怎么理解)|"
-    r"(?:显示|写|画|看到)了?什么|(?:能|可以)?(?:看清|看懂|识别)(?:吗|么)"
-)
-SHORT_IMAGE_QUESTION = re.compile(
-    r"(?:请|麻烦)?\s*(?:帮我)?\s*(?:看看|看一看|看|读|读一读|解读|解析|分析|解释|识别|描述|"
-    r"总结|概括|翻译|提取文字|识别文字|讲讲|说说|OCR)(?:一下|下|一下呗|下呗|呗|吧|吗)?[？?。！!]*",
-    re.IGNORECASE,
-)
 IMAGE_REORDER_SECONDS = 3
-IMAGE_PLACEHOLDER = re.compile(r"\[[^\]\n]{1,10}\]")
-IMAGE_REPLY = re.compile(r"发回|回传|转发|原图发|把.{0,12}图.{0,12}发给我")
 IMAGE_GENERATION = re.compile(
     r"(?:(?:请|麻烦)\s*)?(?:(?:帮我|给我)\s*)?"
     r"(?:(?:生成|制作|做|设计|创建)[^。？！\n]{0,100}(?:图片|图像|插画|照片|海报|效果图|图)|"
@@ -92,6 +84,10 @@ def setup(store):
                 outcome TEXT, reply_id TEXT
             )
         """)
+        run_columns = {column[1] for column in store.db.execute("PRAGMA table_info(codex_task_runs)")}
+        for name, schema in (("summary", "TEXT"), ("failure_reason", "TEXT"), ("hidden", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in run_columns:
+                store.db.execute(f"ALTER TABLE codex_task_runs ADD COLUMN {name} {schema}")
         store.db.execute("""
             INSERT OR IGNORE INTO codex_task_runs(message_id,kind,queued_at,started_at,finished_at,outcome)
             SELECT j.message_id,j.kind,m.created_at,j.started_at,
@@ -101,6 +97,80 @@ def setup(store):
             WHERE j.kind IN ('prompt','image_generation','vision','vision_auto')
               AND (j.state!='result' OR j.started_at IS NOT NULL)
         """, (store.clock(),))
+
+
+TASK_SUMMARIES = {
+    "prompt": "执行你发来的项目指令",
+    "vision": "回答你对附件图片的提问",
+    "vision_auto": "收到图片后自动读图（旧规则）",
+    "image_generation": "按你发来的指令生成图片",
+    "limits": "查询执行额度",
+}
+IMAGE_FAILURES = {
+    400: "执行器拒绝了图片请求，请检查格式或大小。",
+    401: "执行器需要重新登录。",
+    403: "执行器没有执行这项请求的权限。",
+    429: "执行器繁忙或达到限额，请稍后重试。",
+    502: "图片执行失败，执行器未提供更详细的原因。",
+    503: "图片执行器暂时不可用。",
+    504: "图片执行超时。",
+}
+
+
+class ImageTaskError(RuntimeError):
+    """Fixed, user-safe description of an image task failure."""
+
+
+def summarize_task(kind, prompt):
+    summary = TASK_SUMMARIES.get(kind, "处理任务")
+    if kind in ("prompt", "image_generation", "vision") and prompt:
+        excerpt = " ".join(prompt.split())
+        summary += " · " + excerpt[:44] + ("…" if len(excerpt) > 44 else "")
+    return summary
+
+
+def attachment_reason(error):
+    return {
+        "attachment_expired": "原图已过期，请重新发送。",
+        "unknown_owner_attachment": "找不到原图，请重新发送。",
+        "attachment_pending": "原图尚未下载完成。",
+        "media_too_large": "附件太大，无法处理。",
+        "media_cache_full": "图片缓存已满，无法保存生成结果。",
+        "media_invalid": "图片格式无效或内容已损坏。",
+    }.get(error.code, "无法读取或保存图片附件。")
+
+
+def image_http_reason(status):
+    return IMAGE_FAILURES.get(status, f"图片执行器返回 HTTP {status}。")
+
+
+def run_image_task(store, job, view_image, generate_image):
+    from .artifacts import stage_bytes
+    from .errors import BridgeError
+    from .media import image_preview
+
+    generating = job["kind"] == "image_generation"
+    try:
+        if generating:
+            data = generate_image(job["prompt"]) if generate_image else None
+            if not data:
+                raise ImageTaskError("执行器没有返回生成图片。")
+            try:
+                attachment_id = stage_bytes(store, data, "generated-image.png", "image")["attachment_id"]
+            except BridgeError as error:
+                raise ImageTaskError(attachment_reason(error)) from error
+            return "图片已生成。", attachment_id, None
+
+        image = image_preview(store.read_attachment(job["image_id"])["data"])
+        result = view_image(job["prompt"], image) if view_image else None
+        if not result or result.startswith(FAILED):
+            raise ImageTaskError("图片执行失败，执行器未提供更详细的原因。")
+        return result, None, None
+    except BridgeError as error:
+        reason = attachment_reason(error)
+    except ImageTaskError as error:
+        reason = str(error)
+    return ("图片生成失败。" if generating else "图片读取失败。") + "\n原因：" + reason, None, reason
 
 
 def route(text):
@@ -125,6 +195,8 @@ def is_limits_query(text):
 
 def image_generation_prompt(text):
     prompt = route(text)
+    if prompt is None and os.environ.get("DOTSANDCODEX_DOT_IMAGES") == "1":
+        return None
     prompt = text.strip() if prompt is None else prompt
     return prompt if IMAGE_GENERATION.match(prompt) else None
 
@@ -166,13 +238,12 @@ def task_status_text(store, binding, code, *, include_schedules=False):
     rows = store.db.execute("""
         SELECT t.*,r.status AS delivery FROM codex_task_runs t JOIN messages m ON m.id=t.message_id
         LEFT JOIN replies r ON r.client_id=t.reply_id
-        WHERE m.account=? AND m.peer=? AND (?='' OR substr(m.id,5,10)=?)
+        WHERE m.account=? AND m.peer=? AND t.hidden=0 AND (?='' OR substr(m.id,5,10)=?)
     """ + recent_filter + " ORDER BY t.queued_at DESC,m.rowid DESC LIMIT 5",
         (binding["id"], binding["owner"], code, code, *([code] if include_schedules else []))).fetchall()
     if not rows or (code and len(rows) != 1):
         return scheduled or ("【任务】找不到这条任务。发 /任务 查看近期任务。" if code else "【任务】目前没有任务记录。")
-    labels = {"prompt": "项目任务", "image_generation": "生图", "vision": "读图", "vision_auto": "自动读图", "limits": "额度"}
-    output = [scheduled, "【Codex 任务】"] if scheduled else ["【Codex 任务】"]
+    output = [scheduled, "【任务状态】"] if scheduled else ["【任务状态】"]
     now = store.clock()
     for row in rows:
         queued, started, finished = row["queued_at"], row["started_at"], row["finished_at"]
@@ -187,7 +258,11 @@ def task_status_text(store, binding, code, *, include_schedules=False):
             state += " · " + DELIVERY_LABELS.get(row["delivery"], "等待发送")
         elif finished is not None:
             state += " · 等待发送"
-        output.append(f"{task_code(row['message_id'])} · {labels[row['kind']]} · {state}\n{timing}")
+        summary = row["summary"] or TASK_SUMMARIES.get(row["kind"], "处理任务")
+        detail = f"{task_code(row['message_id'])} · {state}\n内容：{summary}"
+        if row["failure_reason"]:
+            detail += "\n原因：" + row["failure_reason"]
+        output.append(detail + "\n" + timing)
     return "\n\n".join(output)
 
 
@@ -250,7 +325,7 @@ def enqueue(store, message_id, prompt, has_attachments, *, limits=False, image_i
         kind = "image_generation"
     result = None
     if has_attachments:
-        result = "【Codex】目前只接收文字指令，请单独发送 /codex 加任务描述。"
+        result = "没有找到可读取的图片。请引用图片后再发指令，或单独发送文字指令。"
     elif image_id and not prompt:
         kind = "vision_auto"
         prompt = IMAGE_OVERVIEW_PROMPT
@@ -276,6 +351,8 @@ def enqueue(store, message_id, prompt, has_attachments, *, limits=False, image_i
         now = store.clock()
         store.db.execute("INSERT INTO codex_task_runs(message_id,kind,queued_at,finished_at,outcome) VALUES(?,?,?,?,?)",
                          (message_id, kind, now, now if rejected else None, "rejected" if rejected else None))
+    store.db.execute("UPDATE codex_task_runs SET summary=? WHERE message_id=?",
+                     (summarize_task(kind, prompt), message_id))
     # The Dot event dispatcher and its pending list both exclude completed work.
     store.db.execute(
         "UPDATE message_work SET state='completed', updated_at=? WHERE message_id=?",
@@ -288,32 +365,6 @@ def ready_or_first_image(store, message_id):
     if images:
         return next((item for item in images if item["status"] == "ready"), images[0])["attachment_id"]
     return None
-
-
-def queue_image_question(store, message_id, text, binding, created_at, *, allow_recent=True):
-    """Called after the bridge has resolved quote links inside the receive transaction."""
-    if IMAGE_REPLY.search(text):
-        return
-    prompt = text.strip()
-    image_id = ready_or_first_image(store, message_id)
-    short_question = SHORT_IMAGE_QUESTION.fullmatch(prompt)
-    refers_to_image = allow_recent and (short_question or IMAGE_QUESTION.search(prompt))
-    if not image_id and refers_to_image:
-        previous = store.db.execute("""
-            SELECT m.id FROM messages m
-            WHERE m.account=? AND m.peer=? AND m.rowid < (SELECT rowid FROM messages WHERE id=?)
-              AND m.created_at BETWEEN ? AND ?
-            ORDER BY m.rowid DESC LIMIT 1
-        """, (binding["id"], binding["owner"], message_id, created_at - 180, created_at)).fetchone()
-        if previous:
-            image_id = ready_or_first_image(store, previous["id"])
-    if not image_id:
-        if refers_to_image and (short_question or prompt.startswith(("这", "上面", "图里", "图中", "图上"))):
-            enqueue(store, message_id, prompt, False, not_before=store.clock() + IMAGE_REORDER_SECONDS)
-        return
-    if IMAGE_PLACEHOLDER.fullmatch(prompt):
-        prompt = ""
-    enqueue(store, message_id, prompt, False, image_id=image_id)
 
 
 def resolve_delayed_image(store, message_id, binding, created_at):
@@ -385,6 +436,8 @@ def request_codex(path, prompt, image=None):
         body = json.dumps(request, ensure_ascii=False).encode()
         conn.request("POST", "/codex", body, {"Content-Type": "application/json"})
         response = conn.getresponse()
+        if image is not None and response.status != 200:
+            raise ImageTaskError(image_http_reason(response.status))
         payload = response.read(262145)
         if len(payload) > 262144 or response.status not in (200, 502, 504):
             return FAILED
@@ -397,8 +450,16 @@ def request_codex(path, prompt, image=None):
             return FAILED + "\n\n" + reply
         return "【Codex】\n" + reply
     except TimeoutError:
-        return TIMEOUT if image is None else "【Codex】读图超时。"
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        if image is not None:
+            raise ImageTaskError("图片执行超时。") from None
+        return TIMEOUT
+    except OSError:
+        if image is not None:
+            raise ImageTaskError("无法连接图片执行器。") from None
+        return FAILED
+    except (ValueError, KeyError, TypeError, http.client.HTTPException):
+        if image is not None:
+            raise ImageTaskError("图片执行器返回的数据无法读取。") from None
         return FAILED
     finally:
         conn.close()
@@ -412,7 +473,7 @@ def format_limits(snapshot):
             continue
         duration = window.get("windowDurationMins")
         used = window.get("usedPercent")
-        if type(duration) is int and type(used) in (float, int) and math.isfinite(used) and 0 <= used <= 100:
+        if type(duration) is int and type(used) in (float, int) and 0 <= used <= 100:
             windows[duration] = window
 
     lines = ["【Codex 额度】"]
@@ -437,9 +498,16 @@ def request_limits(path):
         conn.request("GET", "/limits")
         response = conn.getresponse()
         if response.status != 200:
+            return LIMITS_HTTP_ERRORS.get(response.status, LIMITS_FAILED)
+        payload = response.read(8193)
+        if len(payload) > 8192:
             return LIMITS_FAILED
-        snapshot = json.loads(response.read(8193))
-        return format_limits(snapshot) if isinstance(snapshot, dict) else LIMITS_FAILED
+        snapshot = json.loads(payload)
+        if not isinstance(snapshot, dict) or not ("primary" in snapshot or "secondary" in snapshot):
+            return LIMITS_FAILED
+        return format_limits(snapshot)
+    except TimeoutError:
+        return LIMITS_TIMEOUT
     except (OSError, ValueError, OverflowError, http.client.HTTPException):
         return LIMITS_FAILED
     finally:
@@ -454,12 +522,20 @@ def request_generated_image(path, prompt):
         body = json.dumps({"prompt": prompt}, ensure_ascii=False).encode()
         conn.request("POST", "/image", body, {"Content-Type": "application/json"})
         response = conn.getresponse()
-        if response.status != 200 or response.getheader("Content-Type") != "image/png":
-            return None
+        if response.status != 200:
+            raise ImageTaskError(image_http_reason(response.status))
+        if response.getheader("Content-Type") != "image/png":
+            raise ImageTaskError("执行器返回的内容不是 PNG 图片。")
         data = response.read(MAX_MEDIA + 1)
-        return data if 0 < len(data) <= MAX_MEDIA else None
-    except (OSError, http.client.HTTPException):
-        return None
+        if not 0 < len(data) <= MAX_MEDIA:
+            raise ImageTaskError("生成图片为空或超过大小限制。")
+        return data
+    except TimeoutError:
+        raise ImageTaskError("图片执行超时。") from None
+    except OSError:
+        raise ImageTaskError("无法连接图片执行器。") from None
+    except http.client.HTTPException:
+        raise ImageTaskError("图片执行器返回的数据无法读取。") from None
     finally:
         conn.close()
 
@@ -553,6 +629,7 @@ def tick(store, execute=None, get_limits=None, view_image=None, generate_image=N
             store.db.execute("UPDATE codex_task_runs SET started_at=? WHERE message_id=?", (now, message_id))
 
     result = job["result"]
+    failure_reason = None
     output_attachment = job["result_attachment_id"]
     if job["state"] != "result":
         started = time.monotonic() if not durable and not expired else None
@@ -566,35 +643,16 @@ def tick(store, execute=None, get_limits=None, view_image=None, generate_image=N
             outcome, result = receipt
         elif job["kind"] == "limits":
             result = get_limits() if get_limits else LIMITS_FAILED
-        elif job["kind"] == "image_generation":
-            from .artifacts import stage_bytes
-            from .errors import BridgeError
-
-            result = GENERATION_FAILED
-            data = generate_image(job["prompt"]) if generate_image else None
-            if data:
-                try:
-                    output_attachment = stage_bytes(store, data, "codex-image.png", "image")["attachment_id"]
-                except BridgeError:
-                    pass
-                else:
-                    result = "【Codex】图片已生成。"
-        elif job["kind"] in ("vision", "vision_auto"):
-            from .errors import BridgeError
-            from .media import image_preview
-
-            try:
-                image = image_preview(store.read_attachment(job["image_id"])["data"])
-            except BridgeError:
-                result = VISION_FAILED
-            else:
-                result = view_image(job["prompt"], image) if view_image else FAILED
+        elif job["kind"] in ("image_generation", "vision", "vision_auto"):
+            result, output_attachment, failure_reason = run_image_task(store, job, view_image, generate_image)
         else:
             result = execute(job["prompt"])
         if started is not None:
-            if result.startswith(TIMEOUT) or result == "【Codex】读图超时。":
+            if result.startswith(TIMEOUT) or result in ("【Codex】读图超时。", LIMITS_TIMEOUT):
                 outcome = "timed_out"
-            elif result.startswith(FAILED) or result in (GENERATION_FAILED, VISION_FAILED, LIMITS_FAILED):
+            elif failure_reason or result.startswith(FAILED) or result in (
+                GENERATION_FAILED, VISION_FAILED, LIMITS_FAILED, LIMITS_LOGIN, LIMITS_BUSY
+            ):
                 outcome = "failed"
             result = with_duration(result, time.monotonic() - started)
         elif durable:
@@ -607,8 +665,8 @@ def tick(store, execute=None, get_limits=None, view_image=None, generate_image=N
                 "UPDATE dotsandcodex_jobs SET state='result', result=?, result_attachment_id=?, prompt='' WHERE message_id=?",
                 (result, output_attachment, message_id),
             )
-            store.db.execute("UPDATE codex_task_runs SET finished_at=?,outcome=? WHERE message_id=?",
-                             (store.clock(), outcome, message_id))
+            store.db.execute("UPDATE codex_task_runs SET finished_at=?,outcome=?,failure_reason=? WHERE message_id=?",
+                             (store.clock(), outcome, failure_reason, message_id))
     reply_key = {"vision_auto": IMAGE_OVERVIEW_REPLY_KEY,
                  "image_generation": GENERATED_IMAGE_REPLY_KEY}.get(job["kind"], REPLY_KEY)
     receipt = store.queue_reply(message_id, result, reply_key=reply_key, notice=True, attachment_id=output_attachment)

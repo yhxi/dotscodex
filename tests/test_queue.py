@@ -64,6 +64,20 @@ class QueueTests(unittest.TestCase):
         self.assertIsNone(queue.route(r"c:\docs\README.md"))
         self.assertIsNone(queue.route("小D，解释 c: 前缀"))
 
+    def test_limits_errors_distinguish_service_timeout_and_login(self):
+        for status, expected in ((401, queue.LIMITS_LOGIN), (429, queue.LIMITS_BUSY),
+                                 (502, queue.LIMITS_FAILED), (504, queue.LIMITS_TIMEOUT)):
+            with self.subTest(status=status), patch.object(queue, "UnixConnection") as connection:
+                response = connection.return_value.getresponse.return_value
+                response.status = status
+                self.assertEqual(queue.request_limits("/unused.sock"), expected)
+                response.read.assert_not_called()
+                connection.return_value.close.assert_called_once()
+        for error, expected in ((TimeoutError(), queue.LIMITS_TIMEOUT), (FileNotFoundError(), queue.LIMITS_FAILED)):
+            with self.subTest(error=type(error)), patch.object(queue, "UnixConnection") as connection:
+                connection.return_value.request.side_effect = error
+                self.assertEqual(queue.request_limits("/unused.sock"), expected)
+
     def test_quota_and_progress_can_run_while_a_task_is_running(self):
         with self.store._transaction():
             self.store.db.execute("INSERT INTO messages VALUES ('m2','bot','owner',100)")

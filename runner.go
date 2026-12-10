@@ -109,7 +109,7 @@ func runnerHandler(workspace, codex, jobsDir string, projectTimeout time.Duratio
 		defer cancel()
 		limits, err := readCodexLimits(ctx, codex, workspace)
 		if err != nil {
-			http.Error(w, "Codex limits unavailable", http.StatusBadGateway)
+			writeLimitsError(w, ctx, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

@@ -32,8 +32,11 @@ class Request:
 
 def route(text):
     text = text.strip()
-    from . import codex_queue
+    from . import codex_queue, wechat_operations
 
+    operation = wechat_operations.route(text)
+    if operation:
+        return Request(*operation)
     action = TASK_ACTION.fullmatch(text)
     if action:
         return Request("result" if action[1] == "结果" else "cancel_run", action[2].lower())
@@ -93,7 +96,10 @@ def schedule_time(request, now):
 
 
 def setup(store):
+    from . import wechat_operations
+
     with store._transaction():
+        wechat_operations.setup(store)
         store.db.execute("""
             CREATE TABLE IF NOT EXISTS wechat_scheduled_tasks (
                 message_id TEXT PRIMARY KEY,
@@ -248,22 +254,36 @@ def cancel_task(store, account, peer, code):
 
 def enqueue(store, message_id, account, peer, request, has_attachments):
     """Persist the job with the inbound message and its poll cursor."""
-    from . import codex_queue
+    from . import codex_queue, wechat_operations
 
     now = store.clock()
     due_at, interval = schedule_time(request, now)
     target = "dot"
     prompt = None
     max_lateness = None
+    attachment_id = None
     if has_attachments:
-        confirmation = "【定时】请单独发送文字任务，不要带附件或引用。"
+        confirmation = "请单独发送这条指令，不要带附件或引用。"
     elif request.action == "list":
         confirmation = list_tasks(store, account, peer)
     elif request.action == "cancel":
         confirmation = cancel_task(store, account, peer, request.prompt)
     elif request.action == "status":
         binding = {"id": account, "owner": peer}
-        confirmation = codex_queue.task_status_text(store, binding, request.prompt, include_schedules=True)
+        work = wechat_operations.work_status(store, account, peer, request.prompt)
+        if request.prompt and work:
+            confirmation = work
+        else:
+            tasks = codex_queue.task_status_text(store, binding, request.prompt, include_schedules=True)
+            confirmation = "\n\n".join(filter(None, (work, tasks)))
+    elif request.action in ("help", "help_text"):
+        if request.action == "help":
+            target = "help"
+        confirmation = wechat_operations.HELP_TEXT
+    elif request.action in ("image_status", "resume", "archive", "notification_status",
+                            "notification_pickup", "notification_expired", "notification_week", "image_pickup"):
+        confirmation, attachment_id = wechat_operations.confirmation(
+            store, account, peer, request.action, request.prompt, message_id=message_id)
     elif request.action in ("result", "cancel_run"):
         confirmation = codex_queue.task_action(store, account, peer, request.prompt, request.action)
     elif due_at is None or not request.prompt or len(request.prompt.encode()) > 60000:
@@ -288,9 +308,9 @@ def enqueue(store, message_id, account, peer, request, has_attachments):
             if max_lateness is not None:
                 confirmation += f"\n逾期超过 {max_lateness // 60} 分钟跳过。"
     store.db.execute(
-        """INSERT INTO wechat_scheduled_tasks(message_id,account,peer,due_at,prompt,confirmation,target,interval_seconds,max_lateness)
-           VALUES(?,?,?,?,?,?,?,?,?)""",
-        (message_id, account, peer, due_at or now, prompt, confirmation, target, interval, max_lateness),
+        """INSERT INTO wechat_scheduled_tasks(message_id,account,peer,due_at,prompt,confirmation,target,interval_seconds,max_lateness,attachment_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (message_id, account, peer, due_at or now, prompt, confirmation, target, interval, max_lateness, attachment_id),
     )
     store.db.execute("UPDATE message_work SET state='completed',updated_at=? WHERE message_id=?", (now, message_id))
 
@@ -340,6 +360,7 @@ def advance(store, task, now):
 
 def tick(store):
     from .store import _opaque_id
+    from .wechat_operations import send_confirmation
 
     with store._transaction():
         binding = store.get_binding()
@@ -396,7 +417,7 @@ def tick(store):
     message_id = task["message_id"]
     if task["target"] == "attachment" and task["confirmed"]:
         return send_prepared_attachment(store, task)
-    store.queue_reply(message_id, task["confirmation"], reply_key="wechat-schedule-confirmation")
+    send_confirmation(store, task)
     with store._transaction():
         if task["prompt"] is None:
             store.db.execute("DELETE FROM wechat_scheduled_tasks WHERE message_id=?", (message_id,))
